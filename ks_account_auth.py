@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import sqlite3
 
+from device_login import serialize_device_login
 from flask import jsonify, request
 from werkzeug.security import generate_password_hash
 
@@ -247,6 +248,7 @@ def register_routes(flask_app) -> None:
                 db,
                 user_row=user_row,
                 machine_id=payload["machine_id"],
+                verified_token=payload["token"],
                 device_name=payload["device_name"],
                 app_name=payload["app_name"],
                 app_version=payload["app_version"],
@@ -458,6 +460,13 @@ def manage_login_required(view):
     return manage_app.admin_required(manage_app.login_required(view))
 
 
+def _hash_login_token(token):
+    from app import hash_token
+
+    return hash_token(token)
+
+
+@serialize_device_login("ks_users", "ks_user_devices", "ks_user_id", _hash_login_token)
 def activate_ks_account_for_machine(
     db: sqlite3.Connection,
     *,
@@ -589,7 +598,6 @@ def activate_ks_account_for_machine(
         "UPDATE ks_users SET updated_at = CURRENT_TIMESTAMP WHERE id = ?",
         (user_row["id"],),
     )
-    db.commit()
     return _build_auth_response(
         user_row,
         machine_id=machine_id,

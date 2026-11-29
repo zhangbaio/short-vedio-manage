@@ -19,6 +19,7 @@ from typing import Any
 from urllib import parse as urlparse
 from urllib import request as urlrequest
 
+from device_login import serialize_device_login
 from flask import (
     Flask,
     abort,
@@ -2639,12 +2640,13 @@ def _authenticate_tt_account_from_request(db: sqlite3.Connection, credentials=No
     校验 token 签名、machine_id 一致、tt_users 存在、tt_user_devices 设备有效且 token 哈希匹配。
     成功返回 tt_users 行，否则返回 None。
     """
-    raw_data = request.get_json(silent=True)
-    data = raw_data if isinstance(raw_data, dict) else {}
-    token = str(request.headers.get("X-TT-Token") or data.get("tt_token") or "").strip()
-    machine_id = str(request.headers.get("X-TT-Machine-Id") or data.get("tt_machine_id") or "").strip()
-    account = str(request.headers.get("X-TT-Account") or data.get("tt_account") or "").strip()
-    if credentials is not None:
+    if credentials is None:
+        raw_data = request.get_json(silent=True)
+        data = raw_data if isinstance(raw_data, dict) else {}
+        token = str(request.headers.get("X-TT-Token") or data.get("tt_token") or "").strip()
+        machine_id = str(request.headers.get("X-TT-Machine-Id") or data.get("tt_machine_id") or "").strip()
+        account = str(request.headers.get("X-TT-Account") or data.get("tt_account") or "").strip()
+    else:
         account, machine_id, token = credentials
     if not token or not machine_id:
         return None
@@ -3412,6 +3414,7 @@ def ensure_account_can_login(user_row: sqlite3.Row) -> tuple[bool, str]:
     return True, ""
 
 
+@serialize_device_login("users", "user_devices", "user_id", hash_token)
 def activate_account_for_machine(
     db: sqlite3.Connection,
     *,
@@ -3537,7 +3540,6 @@ def activate_account_for_machine(
         "UPDATE users SET updated_at = CURRENT_TIMESTAMP WHERE id = ?",
         (user_row["id"],),
     )
-    db.commit()
     return build_account_auth_response(
         user_row,
         machine_id=machine_id,
@@ -3602,6 +3604,7 @@ def ensure_tt_account_can_login(user_row: sqlite3.Row) -> tuple[bool, str]:
     return True, ""
 
 
+@serialize_device_login("tt_users", "tt_user_devices", "tt_user_id", hash_token)
 def activate_tt_account_for_machine(
     db: sqlite3.Connection,
     *,
@@ -3740,7 +3743,6 @@ def activate_tt_account_for_machine(
         "UPDATE tt_users SET updated_at = CURRENT_TIMESTAMP WHERE id = ?",
         (user_row["id"],),
     )
-    db.commit()
     return build_tt_account_auth_response(
         user_row,
         machine_id=machine_id,
@@ -4324,6 +4326,7 @@ def client_verify_account():
             db,
             user_row=user_row,
             machine_id=payload["machine_id"],
+            verified_token=payload["token"],
             device_name=payload["device_name"],
             app_name=payload["app_name"],
             app_version=payload["app_version"],
@@ -4482,6 +4485,7 @@ def client_verify_tt_account():
             db,
             user_row=user_row,
             machine_id=payload["machine_id"],
+            verified_token=payload["token"],
             device_name=payload["device_name"],
             app_name=payload["app_name"],
             app_version=payload["app_version"],

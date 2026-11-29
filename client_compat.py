@@ -120,8 +120,8 @@ def register(app, manage):
     def client_features():
         scheme, _, token = request.headers.get("Authorization", "").partition(" ")
         identity = client_identity(
-            request.headers.get("X-Xinge-Account", "").strip(),
-            request.headers.get("X-Xinge-Machine-ID", "").strip(),
+            (request.headers.get("X-Xinge-Account") or request.args.get("account", "")).strip(),
+            (request.headers.get("X-Xinge-Machine-ID") or request.args.get("machine_id", "")).strip(),
             token.strip() if scheme.lower() == "bearer" else "",
         )
         if not identity:
