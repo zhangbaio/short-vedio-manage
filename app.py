@@ -123,7 +123,15 @@ IP_REGION_LOOKUP_URL = os.environ.get(
 ).strip()
 IP_REGION_LOOKUP_TIMEOUT_SECONDS = max(0.2, _float_env("IP_REGION_LOOKUP_TIMEOUT_SECONDS", 4.0))
 IP_REGION_CACHE_DAYS = max(1, _int_env("IP_REGION_CACHE_DAYS", 30))
+IP_REGION_RETRY_DELAY = datetime.timedelta(minutes=15)
+IP_REGION_BACKFILL_INTERVAL_SECONDS = 60
+IP_REGION_BACKFILL_BATCH_SIZE = 12
 UNKNOWN_IP_REGION_TEXT = "未知"
+USER_DEVICE_OWNERS = {
+    "user_devices": "user_id",
+    "tt_user_devices": "tt_user_id",
+    "ks_user_devices": "ks_user_id",
+}
 IP_REGION_TEXT_REPLACEMENTS = (
     ("China Mobile communications corporation", "中国移动"),
     ("China Mobile Communications Corporation", "中国移动"),
@@ -478,9 +486,11 @@ def resolve_ip_region(db: sqlite3.Connection, ip: str) -> str:
             updated_value = datetime.datetime.fromisoformat(updated_at)
         except ValueError:
             updated_value = None
-        if cached_region and updated_value:
-            expires_at = updated_value + datetime.timedelta(days=IP_REGION_CACHE_DAYS)
-            if datetime.datetime.now() < expires_at:
+        if updated_value:
+            now = datetime.datetime.now()
+            if not cached_region and now < updated_value + IP_REGION_RETRY_DELAY:
+                return UNKNOWN_IP_REGION_TEXT
+            if cached_region and now < updated_value + datetime.timedelta(days=IP_REGION_CACHE_DAYS):
                 normalized_cached_region = normalize_ip_region_text(cached_region)
                 if normalized_cached_region != cached_region:
                     db.execute(
@@ -503,7 +513,8 @@ def resolve_ip_region(db: sqlite3.Connection, ip: str) -> str:
             """,
             (normalized_ip, region, datetime.datetime.now().isoformat(timespec="seconds")),
         )
-    return region or (str(row["region"] or "").strip() if row else UNKNOWN_IP_REGION_TEXT)
+    cached_region = str(row["region"] or "").strip() if row else ""
+    return region or cached_region or UNKNOWN_IP_REGION_TEXT
 
 
 def get_request_ip_context(db: sqlite3.Connection) -> tuple[str, str]:
@@ -550,23 +561,28 @@ def enrich_device_ip_region(
     return item, True
 
 
+def _device_list_ip_context(row: sqlite3.Row) -> tuple[str, str]:
+    last_ip = normalize_ip_address(row["last_ip"])
+    login_ip = normalize_ip_address(row["login_ip"])
+    if last_ip:
+        last_region = normalize_ip_region_text(row["last_ip_region"])
+        if last_ip != login_ip or not _is_unknown_ip_region(last_region):
+            return last_ip, last_region
+    return login_ip, normalize_ip_region_text(row["login_ip_region"]) if login_ip else ""
+
+
 def latest_user_device_ip_context(
     db: sqlite3.Connection,
     *,
     table_name: str,
-    owner_column: str,
     owner_id: int,
-) -> tuple[str, str, bool]:
-    allowed = {
-        ("user_devices", "user_id"),
-        ("tt_user_devices", "tt_user_id"),
-        ("ks_user_devices", "ks_user_id"),
-    }
-    if (table_name, owner_column) not in allowed:
-        return "", "", False
+) -> tuple[str, str]:
+    owner_column = USER_DEVICE_OWNERS.get(table_name)
+    if not owner_column:
+        return "", ""
     row = db.execute(
         f"""
-        SELECT id, login_ip, login_ip_region, last_ip, last_ip_region
+        SELECT login_ip, login_ip_region, last_ip, last_ip_region
         FROM {table_name}
         WHERE {owner_column} = ?
           AND (revoked_at IS NULL OR revoked_at = '')
@@ -576,11 +592,68 @@ def latest_user_device_ip_context(
         (owner_id,),
     ).fetchone()
     if not row:
-        return "", "", False
-    item, changed = enrich_device_ip_region(db, table_name, row)
-    ip = normalize_ip_address(item.get("last_ip") or item.get("login_ip") or "")
-    region = normalize_ip_region_text(item.get("last_ip_region") or item.get("login_ip_region") or "")
-    return ip, region, changed
+        return "", ""
+    ip, region = _device_list_ip_context(row)
+    if not ip or not _is_unknown_ip_region(region):
+        return ip, region
+    special = _special_ip_region(ip)
+    if special:
+        return ip, special
+    cached = db.execute("SELECT region FROM ip_region_cache WHERE ip = ?", (ip,)).fetchone()
+    return ip, (normalize_ip_region_text(cached["region"]) if cached else "") or UNKNOWN_IP_REGION_TEXT
+
+
+def backfill_user_ip_regions(db: sqlite3.Connection) -> None:
+    candidates = set()
+    for table, owner_column in USER_DEVICE_OWNERS.items():
+        rows = db.execute(
+            f"""
+            SELECT login_ip, login_ip_region, last_ip, last_ip_region
+            FROM (
+                SELECT login_ip, login_ip_region, last_ip, last_ip_region,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY {owner_column}
+                           ORDER BY COALESCE(last_verified_at, logged_in_at, '') DESC, id DESC
+                       ) AS device_rank
+                FROM {table}
+                WHERE revoked_at IS NULL OR revoked_at = ''
+            )
+            WHERE device_rank = 1
+            """
+        )
+        for row in rows:
+            ip, region = _device_list_ip_context(row)
+            if ip and _is_unknown_ip_region(region) and not _special_ip_region(ip):
+                candidates.add(ip)
+
+    # An empty cache row reserves the IP across workers and delays retries after a failure.
+    claimed = 0
+    for ip in sorted(candidates):
+        now = datetime.datetime.now()
+        attempted_at = now.isoformat(timespec="seconds")
+        retry_cutoff = (now - IP_REGION_RETRY_DELAY).isoformat(timespec="seconds")
+        with db:
+            claim = db.execute(
+                """
+                INSERT INTO ip_region_cache (ip, region, updated_at) VALUES (?, '', ?)
+                ON CONFLICT(ip) DO UPDATE SET region = '', updated_at = excluded.updated_at
+                WHERE COALESCE(ip_region_cache.region, '') IN ('', ?)
+                  AND COALESCE(ip_region_cache.updated_at, '') <= ?
+                """,
+                (ip, attempted_at, UNKNOWN_IP_REGION_TEXT, retry_cutoff),
+            )
+        if not claim.rowcount:
+            continue
+        region = normalize_ip_region_text(_lookup_ip_region_online(ip))
+        if not _is_unknown_ip_region(region):
+            with db:
+                db.execute(
+                    "UPDATE ip_region_cache SET region = ?, updated_at = ? WHERE ip = ? AND region = '' AND updated_at = ?",
+                    (region, datetime.datetime.now().isoformat(timespec="seconds"), ip, attempted_at),
+                )
+        claimed += 1
+        if claimed >= IP_REGION_BACKFILL_BATCH_SIZE:
+            break
 
 
 def close_db(_: Exception | None = None) -> None:
@@ -2509,6 +2582,30 @@ def start_kuaishou_token_refresh_scheduler() -> None:
         _kuaishou_scheduler_started = True
         thread = threading.Thread(target=_kuaishou_token_scheduler_loop, name="kuaishou-token-refresh", daemon=True)
         thread.start()
+
+
+_ip_region_scheduler_lock = threading.Lock()
+_ip_region_scheduler_started = False
+
+
+def _ip_region_backfill_loop() -> None:
+    interval = threading.Event()
+    while not interval.wait(IP_REGION_BACKFILL_INTERVAL_SECONDS):
+        try:
+            with app.app_context():
+                backfill_user_ip_regions(get_db())
+        except Exception:
+            app.logger.exception("User IP region backfill failed")
+
+
+def start_ip_region_backfill_scheduler() -> None:
+    global _ip_region_scheduler_started
+    if app.testing or not IP_REGION_LOOKUP_URL or _ip_region_scheduler_started:
+        return
+    with _ip_region_scheduler_lock:
+        if not _ip_region_scheduler_started:
+            threading.Thread(target=_ip_region_backfill_loop, name="ip-region-backfill", daemon=True).start()
+            _ip_region_scheduler_started = True
 
 def serialize_remote_client(row: sqlite3.Row) -> dict:
     return {
@@ -5759,22 +5856,17 @@ def list_users():
             params,
         ).fetchone()[0]
     items = []
-    changed = False
     for row in rows:
         item = dict(row)
-        ip, region, row_changed = latest_user_device_ip_context(
+        ip, region = latest_user_device_ip_context(
             db,
             table_name="user_devices",
-            owner_column="user_id",
             owner_id=int(item["id"]),
         )
         item["ip"] = ip
         item["ip_region"] = region
         items.append(item)
-        changed = changed or row_changed
     attach_user_video_channel_profile_lists(db, items)
-    if changed:
-        db.commit()
     if paginated:
         pages = math.ceil(total / page_size) if total else 1
         return jsonify(
@@ -6130,7 +6222,6 @@ def list_tt_users():
         )
 
     items = []
-    changed = False
     for row in rows:
         item = dict(row)
         account_profiles = sorted(
@@ -6150,18 +6241,14 @@ def list_tt_users():
                     if company
                 )
             ) or None
-        ip, region, row_changed = latest_user_device_ip_context(
+        ip, region = latest_user_device_ip_context(
             db,
             table_name="tt_user_devices",
-            owner_column="tt_user_id",
             owner_id=int(item["id"]),
         )
         item["ip"] = ip
         item["ip_region"] = region
         items.append(item)
-        changed = changed or row_changed
-    if changed:
-        db.commit()
     if paginated:
         pages = math.ceil(total / page_size) if total else 1
         return jsonify(
@@ -7322,6 +7409,7 @@ def client_upload_remote_image():
 @app.before_request
 def _ensure_background_schedulers_started():
     start_kuaishou_token_refresh_scheduler()
+    start_ip_region_backfill_scheduler()
 
 
 @app.route("/api/remote/attachments/<int:attachment_id>", methods=["GET"])

@@ -3,6 +3,7 @@ let currentRemoteConversationId = null;
 let passwordTargetUserId = null;
 let editingUserId = null;
 let usersCache = [];
+let userListRequest = null;
 let userListState = {
   page: 1,
   pageSize: 20,
@@ -45,15 +46,13 @@ document.addEventListener("DOMContentLoaded", () => {
 
 function initUsersPage() {
   userPageConfig = { ...userPageConfig, ...(window.userPageConfig || {}) };
-  userEditorModal = new bootstrap.Modal(document.getElementById("userEditorModal"));
-  userPasswordModal = new bootstrap.Modal(document.getElementById("userPasswordModal"));
-  userDevicesModal = new bootstrap.Modal(document.getElementById("userDevicesModal"));
-  document.getElementById("addUserBtn")?.addEventListener("click", showUserEditor);
+  document.getElementById("addUserBtn")?.addEventListener("click", () => showUserEditor());
   document.getElementById("createUserBtn")?.addEventListener("click", saveUser);
   document.getElementById("cancelPasswordEditBtn")?.addEventListener("click", hidePasswordEditor);
   document.getElementById("generatePasswordBtn")?.addEventListener("click", fillGeneratedPassword);
   document.getElementById("savePasswordBtn")?.addEventListener("click", resetUserPassword);
   document.getElementById("refreshUsersBtn")?.addEventListener("click", loadUsers);
+  document.getElementById("retryUsersBtn")?.addEventListener("click", loadUsers);
   document.getElementById("userQueryBtn")?.addEventListener("click", () => {
     updateUserFiltersFromInputs();
     userListState.page = 1;
@@ -145,10 +144,33 @@ function buildUserListUrl() {
   return `${userPageConfig.apiBase}?${params.toString()}`;
 }
 
+function showUserListStatus(message, failed = false) {
+  document.getElementById("userListStatus").hidden = !message;
+  const text = document.getElementById("userListMessage");
+  text.textContent = message;
+  text.classList.toggle("text-muted", !failed);
+  text.classList.toggle("text-danger", failed);
+  document.getElementById("retryUsersBtn").hidden = !failed;
+}
+
 async function loadUsers() {
+  userListRequest?.abort();
+  const controller = new AbortController();
+  userListRequest = controller;
+  const timeout = setTimeout(() => controller.abort(), 10000);
+  const tbody = document.getElementById("userTableBody");
+  const mobileList = document.getElementById("userMobileList");
+  const refresh = document.getElementById("refreshUsersBtn");
+  refresh.disabled = true;
+  tbody.setAttribute("aria-busy", "true");
+  showUserListStatus(usersCache.length ? "正在刷新用户列表…" : "正在加载用户…");
   try {
-    const data = await requestJSON(buildUserListUrl());
-    if (!data) return;
+    const data = await requestJSON(buildUserListUrl(), { signal: controller.signal });
+    if (userListRequest !== controller) return;
+    if (!data) {
+      showUserListStatus("用户列表加载失败，请重试。", true);
+      return;
+    }
     const users = Array.isArray(data) ? data : data.items || [];
     if (!Array.isArray(data)) {
       userListState.total = Number(data.total || 0);
@@ -160,8 +182,7 @@ async function loadUsers() {
       }
     }
     usersCache = users;
-    const tbody = document.getElementById("userTableBody");
-    const mobileList = document.getElementById("userMobileList");
+    showUserListStatus("");
     tbody.innerHTML = "";
     if (mobileList) mobileList.innerHTML = "";
     if (!users.length) {
@@ -203,9 +224,25 @@ async function loadUsers() {
       mobileList?.appendChild(buildUserMobileCard(user, actionButtons, statusText, statusClass));
     });
     updateUserPaginationInfo();
-  } catch (error) {
-    showToast(error.message, "danger");
+  } catch {
+    if (userListRequest === controller)
+      showUserListStatus(usersCache.length ? "刷新失败，当前显示上次加载的记录。" : "用户列表加载失败，请重试。", true);
+  } finally {
+    clearTimeout(timeout);
+    if (userListRequest === controller) {
+      userListRequest = null;
+      refresh.disabled = false;
+      tbody.setAttribute("aria-busy", "false");
+    }
   }
+}
+
+function getUserModal(id) {
+  const Modal = window.bootstrap?.Modal;
+  const element = document.getElementById(id);
+  if (Modal && element) return Modal.getOrCreateInstance(element);
+  showToast("操作组件暂不可用，请稍后重试。", "danger");
+  return null;
 }
 
 function updateUserPaginationInfo() {
@@ -381,6 +418,8 @@ function buildUserMobileCard(user, actionButtons, statusText, statusClass) {
 }
 
 function showUserEditor(user = null) {
+  userEditorModal = getUserModal("userEditorModal");
+  if (!userEditorModal) return;
   resetUserForm();
   hidePasswordEditor();
   hideDevicesPanel();
@@ -415,6 +454,8 @@ function hideUserEditor() {
 }
 
 function showPasswordEditor(userId, username) {
+  userPasswordModal = getUserModal("userPasswordModal");
+  if (!userPasswordModal) return;
   hideUserEditor();
   hideDevicesPanel();
   passwordTargetUserId = userId;
@@ -609,6 +650,8 @@ function resetUserForm() {
 }
 
 async function loadUserDevices(userId, username = "") {
+  userDevicesModal = getUserModal("userDevicesModal");
+  if (!userDevicesModal) return;
   try {
     hideUserEditor();
     hidePasswordEditor();
@@ -1181,6 +1224,11 @@ function showToast(message, type = "info") {
   `;
   toastEl.querySelector(".toast-body").textContent = message;
   container.appendChild(toastEl);
+  if (!window.bootstrap?.Toast) {
+    toastEl.classList.add("show");
+    setTimeout(() => toastEl.remove(), 2500);
+    return;
+  }
   const toast = new bootstrap.Toast(toastEl, { delay: 2500, autohide: true });
   toastEl.addEventListener("hidden.bs.toast", () => toastEl.remove());
   toast.show();
@@ -1254,7 +1302,8 @@ async function openCompatibleAccountDialog(id, name, editFeatures) {
   const scope = userPageConfig.apiBase.includes("tt-users") ? "tt"
     : userPageConfig.apiBase.includes("ks-users") ? "ks" : "general";
   const url = `/api/managed-accounts/${scope}/${id}/${editFeatures ? "features" : "cloud-config"}`;
-  const modal = document.getElementById("compatibleAccountModal");
+  const modal = getUserModal("compatibleAccountModal");
+  if (!modal) return;
   const body = document.getElementById("compatibleAccountBody");
   const footer = document.getElementById("compatibleAccountFooter");
   const save = document.getElementById("compatibleAccountSave");
@@ -1290,7 +1339,7 @@ async function openCompatibleAccountDialog(id, name, editFeatures) {
           const payload = {modules: [], web: []};
           body.querySelectorAll("input:not(:checked)").forEach(input => payload[input.dataset.permissionGroup].push(input.value));
           await requestJSON(url, {method: "PUT", headers: {"Content-Type": "application/json"}, body: JSON.stringify(payload)});
-          bootstrap.Modal.getOrCreateInstance(modal).hide();
+          modal.hide();
           showToast("权限已保存", "success");
         } catch (error) {
           showToast(error.message, "danger");
@@ -1312,7 +1361,7 @@ async function openCompatibleAccountDialog(id, name, editFeatures) {
       }
       body.append(list);
     }
-    bootstrap.Modal.getOrCreateInstance(modal).show();
+    modal.show();
   } catch (error) {
     showToast(error.message, "danger");
   }

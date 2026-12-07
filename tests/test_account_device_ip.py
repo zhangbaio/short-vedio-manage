@@ -300,3 +300,70 @@ def test_user_and_tt_lists_include_latest_ip_region(tmp_path, monkeypatch) -> No
     tt_item = next(item for item in tt_users if item["id"] == tt_user_id)
     assert tt_item["ip"] == "27.17.224.43"
     assert tt_item["ip_region"] == "中国 湖北 武汉 中国电信"
+
+
+def test_user_lists_use_local_regions_and_background_backfill(tmp_path, monkeypatch) -> None:
+    client = _setup_test_app(tmp_path, monkeypatch)
+    with client.session_transaction() as session:
+        session.update(user_id=1, username="admin", role="admin")
+
+    accounts = (
+        ("/api/users", "users", "user_devices", "user_id", "8.8.8.8"),
+        ("/api/tt-users", "tt_users", "tt_user_devices", "tt_user_id", "::ffff:8.8.8.8"),
+        ("/api/ks-users", "ks_users", "ks_user_devices", "ks_user_id", "9.9.9.9"),
+    )
+    ids = {}
+    with manage_app.app.app_context():
+        db = manage_app.get_db()
+        for url, users_table, devices_table, owner_column, ip in accounts:
+            owner_id = db.execute(
+                f"INSERT INTO {users_table} (username, password_hash) VALUES (?, 'unused')",
+                (f"backfill-{users_table}",),
+            ).lastrowid
+            ids[url] = owner_id
+            db.execute(
+                f"""
+                INSERT INTO {devices_table} ({owner_column}, machine_id, token_hash, last_ip,
+                    last_ip_region, login_ip, login_ip_region)
+                VALUES (?, 'machine', 'hash', ?, '未知', '1.1.1.1', 'Different IP region')
+                """,
+                (owner_id, ip),
+            )
+        db.execute("INSERT INTO ip_region_cache (ip, region) VALUES ('9.9.9.9', NULL)")
+        db.commit()
+
+    def account(url):
+        response = client.get(url)
+        assert response.status_code == 200
+        return next(item for item in response.get_json() if item["id"] == ids[url])
+
+    lookups = []
+
+    def lookup(ip):
+        assert not manage_app.get_db().in_transaction
+        lookups.append(ip)
+        return "新归属地" if ip == "8.8.8.8" else ""
+
+    monkeypatch.setattr(manage_app, "_lookup_ip_region_online", lookup)
+    for url, _, _, _, _ in accounts:
+        assert account(url)["ip_region"] == "未知"
+    assert lookups == []
+
+    with manage_app.app.app_context():
+        db = manage_app.get_db()
+        assert db.execute("SELECT count(*) FROM ip_region_cache").fetchone()[0] == 1
+        manage_app.backfill_user_ip_regions(db)
+        manage_app.backfill_user_ip_regions(db)
+        assert lookups == ["8.8.8.8", "9.9.9.9"]
+        assert manage_app.resolve_ip_region(db, "9.9.9.9") == "未知"
+        assert lookups == ["8.8.8.8", "9.9.9.9"]
+        db.execute("UPDATE ip_region_cache SET updated_at = '2000-01-01' WHERE ip = '9.9.9.9'")
+        db.commit()
+        manage_app.backfill_user_ip_regions(db)
+        assert lookups == ["8.8.8.8", "9.9.9.9", "9.9.9.9"]
+
+    assert account("/api/users")["ip_region"] == "新归属地"
+    assert account("/api/tt-users")["ip"] == "8.8.8.8"
+    assert account("/api/tt-users")["ip_region"] == "新归属地"
+    assert account("/api/ks-users")["ip_region"] == "未知"
+    assert lookups == ["8.8.8.8", "9.9.9.9", "9.9.9.9"]

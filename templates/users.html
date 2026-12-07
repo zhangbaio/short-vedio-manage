@@ -100,6 +100,10 @@
               </div>
               {% endif %}
 
+              <div class="mb-3" id="userListStatus">
+                <span class="text-muted" id="userListMessage" role="status">正在加载用户…</span>
+                <button type="button" class="btn btn-outline-secondary btn-sm ms-2" id="retryUsersBtn" hidden>重试</button>
+              </div>
               <div class="table-responsive user-list-table-wrap">
                 <table class="table table-hover align-middle mb-0">
                   <thead>

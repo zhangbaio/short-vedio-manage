@@ -278,21 +278,16 @@ def register_routes(flask_app) -> None:
             """
         ).fetchall()
         items = []
-        changed = False
         for row in rows:
             item = dict(row)
-            ip, region, row_changed = manage_app.latest_user_device_ip_context(
+            ip, region = manage_app.latest_user_device_ip_context(
                 db,
                 table_name="ks_user_devices",
-                owner_column="ks_user_id",
                 owner_id=int(item["id"]),
             )
             item["ip"] = ip
             item["ip_region"] = region
             items.append(item)
-            changed = changed or row_changed
-        if changed:
-            db.commit()
         return jsonify(items)
 
     @flask_app.route("/api/ks-users", methods=["POST"])
