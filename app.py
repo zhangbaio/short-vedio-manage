@@ -10,6 +10,7 @@ import os
 import re
 import secrets
 import sqlite3
+import device_sessions
 import threading
 import unicodedata
 import uuid
@@ -301,6 +302,15 @@ app.config["LICENSE_SIGNING_KEY"] = os.environ.get(
     "LICENSE_SIGNING_KEY",
     app.config["SECRET_KEY"],
 )
+app.config["LICENSE_TICKET_SIGNING_KEY"] = os.environ.get("LICENSE_TICKET_SIGNING_KEY", "").strip()
+
+
+@app.after_request
+def prevent_client_session_caching(response):
+    path = request.path
+    if path.startswith(("/client-api/account/", "/client-api/tt/account/", "/client-api/ks/account/")):
+        response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 @app.route("/favicon.ico")
@@ -1291,6 +1301,7 @@ def init_db() -> None:
         seed_default_users(db)
         from ks_account_auth import ensure_schema as ensure_ks_account_schema
 
+        device_sessions.ensure_schema(db)
         ensure_ks_account_schema(db)
         db.commit()
 
@@ -1412,7 +1423,7 @@ def verify_account_token(token: str) -> dict:
         raise ValueError("账号登录凭证无效或已过期")
 
 
-def issue_tt_account_token(*, user_row: sqlite3.Row, machine_id: str) -> str:
+def issue_tt_account_token(*, user_row: sqlite3.Row, machine_id: str, short_lived: bool = False) -> str:
     serializer = get_license_serializer()
     payload = {
         "tt_user_id": user_row["id"],
@@ -1423,17 +1434,19 @@ def issue_tt_account_token(*, user_row: sqlite3.Row, machine_id: str) -> str:
         "expires_at": user_row["expires_at"] or "",
         "issued_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
     }
+    if short_lived:
+        payload["access_exp"] = int(datetime.datetime.now(datetime.timezone.utc).timestamp()) + device_sessions.ACCESS_SECONDS
     return serializer.dumps(payload, salt=TT_ACCOUNT_TOKEN_SALT)
 
 
 def verify_tt_account_token(token: str) -> dict:
     serializer = get_license_serializer()
     try:
-        return serializer.loads(
+        return device_sessions.validate_access_claim(serializer.loads(
             token,
             salt=TT_ACCOUNT_TOKEN_SALT,
             max_age=ACCOUNT_TOKEN_MAX_AGE_SECONDS,
-        )
+        ))
     except (BadSignature, BadTimeSignature, SignatureExpired):
         raise ValueError("TT账号登录凭证无效或已过期")
 
@@ -1448,7 +1461,7 @@ def _base64url_decode(value: str) -> bytes:
 
 
 def get_license_ticket_private_key() -> ec.EllipticCurvePrivateKey:
-    secret = str(app.config["LICENSE_SIGNING_KEY"] or "").encode("utf-8")
+    secret = str(app.config["LICENSE_TICKET_SIGNING_KEY"] or app.config["LICENSE_SIGNING_KEY"] or "").encode("utf-8")
     if not secret:
         raise RuntimeError("LICENSE_SIGNING_KEY must not be empty")
     key_material = HKDF(
@@ -2686,9 +2699,12 @@ def get_remote_client_by_public_id(db: sqlite3.Connection, client_id: str) -> sq
 
 def authenticate_remote_client(db: sqlite3.Connection, client_id: str, client_token: str) -> sqlite3.Row | None:
     row = get_remote_client_by_public_id(db, client_id)
-    if not row:
+    if not row or not client_token:
         return None
-    if hash_remote_client_token(client_token) != row["client_token_hash"]:
+    if not secrets.compare_digest(hash_remote_client_token(client_token), str(row["client_token_hash"] or "")):
+        return None
+    owner = db.execute("SELECT * FROM users WHERE id = ?", (row["owner_user_id"],)).fetchone()
+    if not owner or not ensure_account_can_login(owner)[0]:
         return None
     return row
 
@@ -2771,7 +2787,7 @@ def _authenticate_tt_account_from_request(db: sqlite3.Connection, credentials=No
         """,
         (user_row["id"], machine_id),
     ).fetchone()
-    if not device_row or device_row["token_hash"] != hash_token(token):
+    if not device_row or not secrets.compare_digest(str(device_row["token_hash"] or ""), hash_token(token)):
         return None
     return user_row
 
@@ -3711,6 +3727,8 @@ def activate_tt_account_for_machine(
     app_name: str,
     app_version: str,
     force_login: bool = False,
+    use_refresh: bool = False,
+    preserve_access_token: str = "",
     client_ip: str = "",
     client_ip_region: str = "",
 ) -> dict:
@@ -3727,7 +3745,7 @@ def activate_tt_account_for_machine(
         (user_row["id"], machine_id),
     ).fetchone()
 
-    token = issue_tt_account_token(user_row=user_row, machine_id=machine_id)
+    token = preserve_access_token or issue_tt_account_token(user_row=user_row, machine_id=machine_id, short_lived=use_refresh)
     token_hash = hash_token(token)
     now_value = now_iso()
     normalized_client_ip = normalize_ip_address(client_ip)
@@ -3840,7 +3858,7 @@ def activate_tt_account_for_machine(
         "UPDATE tt_users SET updated_at = CURRENT_TIMESTAMP WHERE id = ?",
         (user_row["id"],),
     )
-    return build_tt_account_auth_response(
+    response = build_tt_account_auth_response(
         user_row,
         machine_id=machine_id,
         token=token,
@@ -3854,6 +3872,7 @@ def activate_tt_account_for_machine(
         app_name=app_name,
         app_version=app_version,
     )
+    return device_sessions.attach_session(db, "tt", user_row["id"], machine_id, response) if use_refresh else response
 
 
 def build_client_license_response(
@@ -4460,6 +4479,7 @@ def client_login_tt_account():
             app_name=payload["app_name"],
             app_version=payload["app_version"],
             force_login=payload["force_login"],
+            use_refresh=data.get("session_protocol") == 2,
             client_ip=client_ip,
             client_ip_region=client_ip_region,
         )
@@ -4468,10 +4488,28 @@ def client_login_tt_account():
     return jsonify({"ok": True, "data": result})
 
 
+@app.route("/client-api/tt/account/refresh", methods=["POST"])
+@app.route("/tt/account/refresh", methods=["POST"])
+def client_refresh_tt_account():
+    response = device_sessions.rotate(
+        get_db(), "tt", request.get_json(silent=True),
+        signing_secret=app.config["LICENSE_SIGNING_KEY"], ensure_account=ensure_tt_account_can_login,
+        issue_access=issue_tt_account_token, build_response=build_tt_account_auth_response,
+    )
+    if response is None:
+        return jsonify({"ok": False, "message": "设备会话已失效，请重新登录"}), 401
+    return jsonify({"ok": True, "data": response})
+
+
 @app.route("/client-api/tt/account/logout", methods=["POST"])
 @app.route("/tt/account/logout", methods=["POST"])
 def client_logout_tt_account():
     data = request.get_json(silent=True) or {}
+    if isinstance(data, dict) and "refresh_token" in data:
+        db = get_db()
+        device_sessions.revoke(db, "tt", data, now_iso(), on_revoked=lambda owner, machine:
+                               delete_tt_client_accounts_for_machine(db, owner_tt_user_id=owner, machine_id=machine))
+        return jsonify({"ok": True})
     machine_id = str(data.get("machine_id") or "").strip()
     token = str(data.get("token") or "").strip()
     account = str(data.get("account") or data.get("username") or data.get("email") or "").strip()
@@ -4583,6 +4621,7 @@ def client_verify_tt_account():
             user_row=user_row,
             machine_id=payload["machine_id"],
             verified_token=payload["token"],
+            preserve_access_token=payload["token"] if "access_exp" in token_payload else "",
             device_name=payload["device_name"],
             app_name=payload["app_name"],
             app_version=payload["app_version"],

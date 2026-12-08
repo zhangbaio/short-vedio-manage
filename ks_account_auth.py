@@ -7,6 +7,7 @@ TikTok 的登录凭证不能用来打开云帆。
 from __future__ import annotations
 
 import sqlite3
+import device_sessions
 
 from device_login import serialize_device_login
 from flask import jsonify, request
@@ -68,7 +69,7 @@ def ensure_schema(db: sqlite3.Connection) -> None:
     )
 
 
-def issue_ks_account_token(*, user_row: sqlite3.Row, machine_id: str) -> str:
+def issue_ks_account_token(*, user_row: sqlite3.Row, machine_id: str, short_lived: bool = False) -> str:
     import datetime
 
     import app as manage_app
@@ -83,6 +84,8 @@ def issue_ks_account_token(*, user_row: sqlite3.Row, machine_id: str) -> str:
         "expires_at": user_row["expires_at"] or "",
         "issued_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
     }
+    if short_lived:
+        payload["access_exp"] = int(datetime.datetime.now(datetime.timezone.utc).timestamp()) + device_sessions.ACCESS_SECONDS
     return serializer.dumps(payload, salt=KS_ACCOUNT_TOKEN_SALT)
 
 
@@ -93,11 +96,11 @@ def verify_ks_account_token(token: str) -> dict:
     try:
         from itsdangerous import BadSignature, BadTimeSignature, SignatureExpired
 
-        return serializer.loads(
+        return device_sessions.validate_access_claim(serializer.loads(
             token,
             salt=KS_ACCOUNT_TOKEN_SALT,
             max_age=manage_app.ACCOUNT_TOKEN_MAX_AGE_SECONDS,
-        )
+        ))
     except (BadSignature, BadTimeSignature, SignatureExpired):
         raise ValueError("快手授权账号登录凭证无效或已过期")
 
@@ -130,6 +133,7 @@ def register_routes(flask_app) -> None:
                 app_name=payload["app_name"],
                 app_version=payload["app_version"],
                 force_login=payload["force_login"],
+                use_refresh=data.get("session_protocol") == 2,
                 client_ip=client_ip,
                 client_ip_region=client_ip_region,
             )
@@ -137,12 +141,29 @@ def register_routes(flask_app) -> None:
             return jsonify({"ok": False, "message": str(exc)}), 400
         return jsonify({"ok": True, "data": result})
 
+    @flask_app.route("/client-api/ks/account/refresh", methods=["POST"])
+    @flask_app.route("/ks/account/refresh", methods=["POST"])
+    def client_refresh_ks_account():
+        import app as manage_app
+
+        response = device_sessions.rotate(
+            manage_app.get_db(), "ks", request.get_json(silent=True),
+            signing_secret=manage_app.app.config["LICENSE_SIGNING_KEY"], ensure_account=_ensure_can_login,
+            issue_access=issue_ks_account_token, build_response=_build_auth_response,
+        )
+        if response is None:
+            return jsonify({"ok": False, "message": "设备会话已失效，请重新登录"}), 401
+        return jsonify({"ok": True, "data": response})
+
     @flask_app.route("/client-api/ks/account/logout", methods=["POST"])
     @flask_app.route("/ks/account/logout", methods=["POST"])
     def client_logout_ks_account():
         import app as manage_app
 
         data = request.get_json(silent=True) or {}
+        if isinstance(data, dict) and "refresh_token" in data:
+            device_sessions.revoke(manage_app.get_db(), "ks", data, manage_app.now_iso())
+            return jsonify({"ok": True})
         machine_id = str(data.get("machine_id") or "").strip()
         token = str(data.get("token") or "").strip()
         account = str(data.get("account") or data.get("username") or data.get("email") or "").strip()
@@ -249,6 +270,7 @@ def register_routes(flask_app) -> None:
                 user_row=user_row,
                 machine_id=payload["machine_id"],
                 verified_token=payload["token"],
+                preserve_access_token=payload["token"] if "access_exp" in token_payload else "",
                 device_name=payload["device_name"],
                 app_name=payload["app_name"],
                 app_version=payload["app_version"],
@@ -471,6 +493,8 @@ def activate_ks_account_for_machine(
     app_name: str,
     app_version: str,
     force_login: bool = False,
+    use_refresh: bool = False,
+    preserve_access_token: str = "",
     client_ip: str = "",
     client_ip_region: str = "",
 ) -> dict:
@@ -489,7 +513,7 @@ def activate_ks_account_for_machine(
         (user_row["id"], machine_id),
     ).fetchone()
 
-    token = issue_ks_account_token(user_row=user_row, machine_id=machine_id)
+    token = preserve_access_token or issue_ks_account_token(user_row=user_row, machine_id=machine_id, short_lived=use_refresh)
     token_hash = manage_app.hash_token(token)
     now_value = manage_app.now_iso()
     normalized_client_ip = manage_app.normalize_ip_address(client_ip)
@@ -593,7 +617,7 @@ def activate_ks_account_for_machine(
         "UPDATE ks_users SET updated_at = CURRENT_TIMESTAMP WHERE id = ?",
         (user_row["id"],),
     )
-    return _build_auth_response(
+    response = _build_auth_response(
         user_row,
         machine_id=machine_id,
         token=token,
@@ -607,6 +631,7 @@ def activate_ks_account_for_machine(
         app_name=app_name,
         app_version=app_version,
     )
+    return device_sessions.attach_session(db, "ks", user_row["id"], machine_id, response) if use_refresh else response
 
 
 def _get_user_by_account(db: sqlite3.Connection, account: str) -> sqlite3.Row | None:

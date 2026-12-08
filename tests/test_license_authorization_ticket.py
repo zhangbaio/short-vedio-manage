@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 import datetime
+import time
+import uuid
 
 import app as manage_app
+import pytest
+from werkzeug.security import generate_password_hash
 
 
 def _setup_test_app(tmp_path, monkeypatch):
@@ -40,6 +44,74 @@ def _create_license() -> None:
         ),
     )
     db.commit()
+
+
+def test_remote_client_requests_are_denied_when_owner_is_disabled(tmp_path, monkeypatch):
+    client = _setup_test_app(tmp_path, monkeypatch)
+    with manage_app.app.app_context():
+        db = manage_app.get_db()
+        owner = db.execute(
+            "INSERT INTO users (username, password_hash) VALUES (?, ?)",
+            ("test-remote-owner", "unused"),
+        ).lastrowid
+        row, token = manage_app.create_remote_client_record(db, owner_user_id=owner, client_name="test-device")
+        client_id = row["client_id"]
+        assert manage_app.authenticate_remote_client(db, client_id, token) is not None
+        db.execute("UPDATE users SET status='disabled' WHERE id=?", (owner,))
+        db.commit()
+    response = client.post("/client-api/upload-records/batch", json={"records": []}, headers={
+        "X-Remote-Client-Id": client_id, "X-Remote-Client-Token": token,
+    })
+    assert response.status_code == 401
+
+
+def test_software_session_endpoints_prohibit_caching(tmp_path, monkeypatch):
+    client = _setup_test_app(tmp_path, monkeypatch)
+    response = client.post("/client-api/tt/account/verify", json={})
+    assert response.status_code == 400
+    assert response.headers["Cache-Control"] == "no-store"
+
+
+@pytest.mark.parametrize("product", ["tt", "ks"])
+def test_refresh_rotates_once_survives_lost_response_and_stops_after_revocation(tmp_path, monkeypatch, product):
+    client = _setup_test_app(tmp_path, monkeypatch)
+    users, devices, owner_column = manage_app.device_sessions.DEVICE_TABLES[product]
+    with manage_app.app.app_context():
+        db = manage_app.get_db()
+        owner = db.execute(f"INSERT INTO {users}(username,password_hash) VALUES (?,?)",
+                           ("rotation-test", generate_password_hash("test-password"))).lastrowid
+        db.commit()
+
+    path = f"/client-api/{product}/account"
+    base = {"machine_id": "test-machine", "app_name": "测试助手", "app_version": "1.0", "account": "rotation-test"}
+    login = client.post(path + "/login", json={**base, "account": "rotation-test",
+                        "password": "test-password", "session_protocol": 2})
+    assert login.status_code == 200, login.get_json()
+    session = login.get_json()["data"]
+    assert 0 < session["access_expires_at"] - time.time() <= 15 * 60 + 1
+    assert session["refresh_expires_at"] > session["access_expires_at"]
+
+    verified = client.post(path + "/verify", json={**base, "token": session["token"]})
+    assert verified.status_code == 200, verified.get_json()
+    assert verified.get_json()["data"]["token"] == session["token"]
+
+    request = {**base, "refresh_token": session["refresh_token"], "request_id": uuid.uuid4().hex}
+    rotated = client.post(path + "/refresh", json=request)
+    assert rotated.status_code == 200, rotated.get_json()
+    renewed = rotated.get_json()["data"]
+    assert renewed["token"] != session["token"]
+    assert renewed["refresh_token"] != session["refresh_token"]
+    assert client.post(path + "/refresh", json=request).get_json()["data"] == renewed
+    assert client.post(path + "/refresh", json={**request, "request_id": uuid.uuid4().hex}).status_code == 401
+    assert client.post(path + "/verify", json={**base, "token": session["token"]}).status_code != 200
+    assert client.post(path + "/refresh", json={**request, "machine_id": "other-machine"}).status_code == 401
+
+    with manage_app.app.app_context():
+        db = manage_app.get_db()
+        db.execute(f"UPDATE {devices} SET revoked_at=? WHERE {owner_column}=?", (manage_app.now_iso(), owner))
+        db.commit()
+    assert client.post(path + "/refresh", json={**request, "refresh_token": renewed["refresh_token"]}).status_code == 401
+    assert client.post(path + "/refresh", json=request).status_code == 401
 
 
 def test_license_activate_and_verify_return_signed_ticket(tmp_path, monkeypatch) -> None:

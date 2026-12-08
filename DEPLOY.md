@@ -75,6 +75,8 @@ cp .env.example .env.production
 
 ### 3. 修改 SECRET_KEY 和 LICENSE_SIGNING_KEY（必须）
 
+管理站会话和客户端令牌应使用不同的密钥。可通过 `LICENSE_TICKET_SIGNING_KEY` 进一步独立管理授权票据签名。启用独立签名密钥前，先发布信任对应公钥的客户端并验证兼容性。该变量留空时，服务器继续使用现有票据签名密钥。已经发布的客户端依赖内置公钥，因此不要直接更换正在使用的签名密钥。
+
 > ⚠️ 生产环境必须修改，否则 Session 和桌面端授权 token 都存在安全风险。
 
 ```bash
